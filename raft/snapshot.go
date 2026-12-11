@@ -60,20 +60,21 @@ func (r *Raft) Snapshot(index int, data []byte) error {
 	// Keep the tail strictly after the snapshot point.
 	tail := make([]LogEntry, 0, len(r.log)-arrayIdx-1)
 	tail = append(tail, r.log[arrayIdx+1:]...)
+
+	// Durability invariant: persist both files BEFORE publishing the new
+	// in-memory view, so a partial failure leaves memory == disk. The
+	// adapter writes snapshot first, then raft state (crash-safe order).
+	if err := r.persister.SaveSnapshotAndState(data, index, snapTerm,
+		r.currentTerm, r.votedFor, tail); err != nil {
+		return fmt.Errorf("persist snapshot+state: %w", err)
+	}
+
+	// Publish the new in-memory view only after durable success.
 	r.log = tail
 	r.logBase = index
-
 	r.snapshot = append([]byte(nil), data...)
 	r.snapshotIndex = index
 	r.snapshotTerm = snapTerm
-
-	// Durability invariant: persist before reporting success.
-	if err := r.persist(); err != nil {
-		return fmt.Errorf("persist raft state after snapshot: %w", err)
-	}
-	if err := r.persister.SaveSnapshot(r.snapshot, r.snapshotIndex, r.snapshotTerm); err != nil {
-		return fmt.Errorf("save snapshot: %w", err)
-	}
 
 	r.logger.Info("snapshot taken",
 		slog.Int("index", index),

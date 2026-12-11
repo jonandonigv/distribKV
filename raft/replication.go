@@ -482,6 +482,14 @@ func (r *Raft) InstallSnapshot(ctx context.Context, req *raftpb.InstallSnapshotR
 			tail = append(tail, e)
 		}
 	}
+
+	// Durability invariant: persist both files BEFORE publishing the new
+	// in-memory view. Adapter writes snapshot first, then raft state.
+	if err := r.persister.SaveSnapshotAndState(req.Data, lastIdx, int(req.LastIncludedTerm),
+		r.currentTerm, r.votedFor, tail); err != nil {
+		return nil, fmt.Errorf("persist snapshot+state after InstallSnapshot: %w", err)
+	}
+
 	r.log = tail
 	r.logBase = lastIdx
 	r.snapshot = append([]byte(nil), req.Data...)
@@ -491,13 +499,6 @@ func (r *Raft) InstallSnapshot(ctx context.Context, req *raftpb.InstallSnapshotR
 		r.commitIndex = lastIdx
 	}
 	r.lastApplied = lastIdx
-
-	if err := r.persist(); err != nil {
-		return nil, fmt.Errorf("persist raft state after InstallSnapshot: %w", err)
-	}
-	if err := r.persister.SaveSnapshot(r.snapshot, r.snapshotIndex, r.snapshotTerm); err != nil {
-		return nil, fmt.Errorf("save snapshot after InstallSnapshot: %w", err)
-	}
 
 	select {
 	case r.applyCh <- ApplyMsg{
