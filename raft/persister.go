@@ -49,6 +49,15 @@ type Persister interface {
 	// LoadSnapshot restores a previously-saved snapshot. Returns
 	// ErrNoSnapshot when none exists (fresh node).
 	LoadSnapshot() (data []byte, lastIncludedIndex int, lastIncludedTerm int, err error)
+
+	// SaveSnapshotAndState persists the snapshot bytes AND the raft state
+	// (term/votedFor/log) as one coordinated operation. The adapter writes
+	// the snapshot first, then the raft state, so a crash leaves the older
+	// (longer) log intact and recoverable. On any partial failure the
+	// adapter leaves durable state consistent and returns an error; the
+	// caller must not publish the new in-memory view on error.
+	SaveSnapshotAndState(data []byte, lastIncludedIndex int, lastIncludedTerm int,
+		currentTerm int, votedFor int, log []LogEntry) error
 }
 
 // ---------------------------------------------------------------------------
@@ -68,6 +77,8 @@ type MemoryPersister struct {
 	snapshotIndex int
 	snapshotTerm  int
 	hasSnapshot   bool
+
+	snapshotSaveErr error
 }
 
 // NewMemoryPersister returns a ready in-memory persister. Initial state
@@ -86,6 +97,14 @@ func (m *MemoryPersister) SetSaveErr(err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.saveErr = err
+}
+
+// SetSnapshotSaveErr injects an error to be returned by the next
+// SaveSnapshot / SaveSnapshotAndState snapshot write. Pass nil to clear.
+func (m *MemoryPersister) SetSnapshotSaveErr(err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.snapshotSaveErr = err
 }
 
 // Save stores the state in memory.
@@ -134,6 +153,9 @@ func (m *MemoryPersister) Load() (int, int, []LogEntry, error) {
 func (m *MemoryPersister) SaveSnapshot(data []byte, lastIncludedIndex int, lastIncludedTerm int) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.snapshotSaveErr != nil {
+		return m.snapshotSaveErr
+	}
 	if m.saveErr != nil {
 		return m.saveErr
 	}
@@ -143,6 +165,50 @@ func (m *MemoryPersister) SaveSnapshot(data []byte, lastIncludedIndex int, lastI
 	m.snapshotIndex = lastIncludedIndex
 	m.snapshotTerm = lastIncludedTerm
 	m.hasSnapshot = true
+	return nil
+}
+
+// SaveSnapshotAndState persists snapshot first, then raft state, with
+// rollback of the snapshot on a state-write failure.
+func (m *MemoryPersister) SaveSnapshotAndState(data []byte, lastIncludedIndex int, lastIncludedTerm int,
+	currentTerm int, votedFor int, log []LogEntry) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.snapshotSaveErr != nil {
+		return m.snapshotSaveErr
+	}
+
+	// Save previous snapshot for rollback.
+	prevSnap := m.snapshot
+	prevIdx := m.snapshotIndex
+	prevTerm := m.snapshotTerm
+	prevHas := m.hasSnapshot
+
+	snapshot := make([]byte, len(data))
+	copy(snapshot, data)
+	m.snapshot = snapshot
+	m.snapshotIndex = lastIncludedIndex
+	m.snapshotTerm = lastIncludedTerm
+	m.hasSnapshot = true
+
+	if m.saveErr != nil {
+		// Roll back snapshot to prior durable view.
+		m.snapshot = prevSnap
+		m.snapshotIndex = prevIdx
+		m.snapshotTerm = prevTerm
+		m.hasSnapshot = prevHas
+		return m.saveErr
+	}
+
+	m.currentTerm = currentTerm
+	m.votedFor = votedFor
+	m.log = make([]LogEntry, len(log))
+	for i, e := range log {
+		cmd := make([]byte, len(e.Command))
+		copy(cmd, e.Command)
+		m.log[i] = LogEntry{Index: e.Index, Term: e.Term, Command: cmd}
+	}
 	return nil
 }
 
@@ -293,6 +359,50 @@ func (p *FilePersister) SaveSnapshot(data []byte, lastIncludedIndex int, lastInc
 	copy(buf[snapshotHdrSz:], data)
 
 	return p.atomicWrite(p.snapshotFile, buf)
+}
+
+// SaveSnapshotAndState writes the snapshot file first, then the raft-state
+// file. A crash between the two leaves the older (longer) log in
+// raft-state.json, which recovery handles by taking the max of the two
+// bases. On failure the already-written snapshot may remain; this is safe.
+func (p *FilePersister) SaveSnapshotAndState(data []byte, lastIncludedIndex int, lastIncludedTerm int,
+	currentTerm int, votedFor int, log []LogEntry) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if data == nil {
+		data = []byte{}
+	}
+	buf := make([]byte, snapshotHdrSz+len(data))
+	copy(buf, snapshotMagic[:])
+	binary.LittleEndian.PutUint64(buf[8:16], uint64(lastIncludedIndex))
+	binary.LittleEndian.PutUint64(buf[16:24], uint64(lastIncludedTerm))
+	copy(buf[snapshotHdrSz:], data)
+	if err := p.atomicWrite(p.snapshotFile, buf); err != nil {
+		return fmt.Errorf("save snapshot: %w", err)
+	}
+
+	persistentLog := make([]persistentEntry, len(log))
+	for i, e := range log {
+		persistentLog[i] = persistentEntry{
+			Index:   e.Index,
+			Term:    e.Term,
+			Command: base64.StdEncoding.EncodeToString(e.Command),
+		}
+	}
+	state := persistentState{
+		CurrentTerm: currentTerm,
+		VotedFor:    votedFor,
+		Log:         persistentLog,
+	}
+	stateData, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode state: %w", err)
+	}
+	if err := p.atomicWrite(p.filename, stateData); err != nil {
+		return fmt.Errorf("persist raft state after snapshot: %w", err)
+	}
+	return nil
 }
 
 // LoadSnapshot reads the snapshot file and validates the header. Returns
